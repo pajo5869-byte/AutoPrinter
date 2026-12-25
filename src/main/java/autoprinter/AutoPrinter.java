@@ -142,6 +142,8 @@ public class AutoPrinter implements ClientModInitializer {
         mc.options.sneakKey.setPressed(true); // so clicking chests etc. places instead of opening
         float oldYaw = mc.player.getYaw(), oldPitch = mc.player.getPitch();
         boolean topUp = mc.world.getBlockState(target).isOf(want.getBlock()); // second half of a double slab
+        // First pass looks straight at the block; other angles are only for directions that need them
+        for (boolean direct : new boolean[]{true, false})
         for (Direction side : Direction.values()) {
             BlockPos support = topUp ? target : target.offset(side);
             if (mc.world.getBlockState(support).isReplaceable()) continue;
@@ -151,8 +153,10 @@ public class AutoPrinter implements ClientModInitializer {
                     : Vec3d.ofCenter(support).add(Vec3d.of(face.getVector()).multiply(0.5))
                         .add(0, face.getAxis().isHorizontal() ? dy : 0, 0);
                 BlockHitResult result = new BlockHitResult(hit, topUp ? Direction.UP : face, support, false);
-                for (float yaw : new float[]{0, 90, 180, -90}) for (float pitch : new float[]{0, 75, -75}) {
-                    mc.player.setYaw(yaw); mc.player.setPitch(pitch);
+                for (float yaw : direct ? new float[]{0} : new float[]{0, 90, 180, -90})
+                for (float pitch : direct ? new float[]{0} : new float[]{0, 75, -75}) {
+                    if (direct) look(mc, hit);
+                    else { mc.player.setYaw(yaw); mc.player.setPitch(pitch); }
                     var ctx = new ItemPlacementContext(mc.player, Hand.MAIN_HAND, mc.player.getMainHandStack(), result);
                     BlockState got = want.getBlock().getPlacementState(ctx);
                     if (got == null || !(topUp || sameDirection(want, got))) continue;
