@@ -429,6 +429,18 @@ public class AutoPrinter implements ClientModInitializer {
     // Clicks a Yes/Confirm button or slot, if one is showing
     boolean confirm(MinecraftClient mc) {
         if (mc.currentScreen == null) return false;
+        // Chest-style "Confirm Purchase": red pane, the item, green pane
+        if (mc.currentScreen instanceof HandledScreen<?> gui
+            && gui.getScreenHandler() instanceof GenericContainerScreenHandler box
+            && box.getRows() == 3 && box.getSlot(13).getStack().isOf(buying)) {
+            for (int i = 0; i < 27; i++) {
+                ItemStack st = box.getSlot(i).getStack();
+                if (st.isOf(Items.LIME_STAINED_GLASS_PANE) || st.isOf(Items.GREEN_STAINED_GLASS_PANE)) {
+                    mc.interactionManager.clickSlot(box.syncId, i, 0, SlotActionType.PICKUP, mc.player);
+                    return true;
+                }
+            }
+        }
         if (pressYes(mc.currentScreen)) return true;
         if (mc.currentScreen instanceof HandledScreen<?> hs) {
             var h = hs.getScreenHandler();
