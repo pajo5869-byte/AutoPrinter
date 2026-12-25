@@ -38,7 +38,7 @@ import static net.fabricmc.fabric.api.client.command.v2.ClientCommandManager.*;
 public class AutoPrinter implements ClientModInitializer {
     static final int SCAN = 16;
     static final double REACH = 4.3;
-    static final Pattern PRICE = Pattern.compile("^\\s*\\$\\s*([\\d,]+(?:\\.\\d+)?)\\s*([KMBT]?)\\s*$", Pattern.CASE_INSENSITIVE);
+    static final Pattern PRICE = Pattern.compile("\\$\\s*([\\d,]+(?:\\.\\d+)?)\\s*([KMBT]?)", Pattern.CASE_INSENSITIVE);
 
     boolean running, autoConfirm, clickedConfirm, openGui;
     KeyBinding key;
@@ -394,7 +394,7 @@ public class AutoPrinter implements ClientModInitializer {
                 || !(hs.getScreenHandler() instanceof GenericContainerScreenHandler h)) { failBuy(mc, "AH did not open"); return; }
             int bestSlot = -1; long bestTotal = Long.MAX_VALUE;
             int need = needCount(mc, buying);
-            for (int i = 0; i < h.getRows() * 9; i++) {
+            for (int i = 0; i < (h.getRows() - 1) * 9; i++) {
                 ItemStack st = h.getSlot(i).getStack();
                 if (!st.isOf(buying) || st.getCount() < need) continue;
                 long total = price(mc, st);
@@ -405,6 +405,7 @@ public class AutoPrinter implements ClientModInitializer {
                     bestSlot = i; bestTotal = total;
                 }
             }
+            if (bestSlot < 0) report(mc, h, need);
             if (bestSlot < 0) { failBuy(mc, "No listing of " + need + "+ within limits for " + buying.getName().getString()); return; }
             have = count(mc, buying);
             spent += bestTotal; // the click buys immediately, so count it now
@@ -470,6 +471,27 @@ public class AutoPrinter implements ClientModInitializer {
         return Math.max(n, 1);
     }
 
+    // Says why nothing was clicked, and shows one tooltip exactly as the bot reads it
+    void report(MinecraftClient mc, GenericContainerScreenHandler h, int need) {
+        int match = 0, small = 0, noPrice = 0, costly = 0;
+        ItemStack sample = null;
+        for (int i = 0; i < (h.getRows() - 1) * 9; i++) {
+            ItemStack st = h.getSlot(i).getStack();
+            if (st.isEmpty()) continue;
+            if (sample == null) sample = st;
+            if (!st.isOf(buying)) continue;
+            if (match++ == 0) sample = st;
+            long total = price(mc, st);
+            if (st.getCount() < need) small++;
+            else if (total <= 0) noPrice++;
+            else if ((double) total / st.getCount() > maxEach || spent + total > budget) costly++;
+        }
+        say(mc, "Matching " + match + ", too small " + small + ", price unreadable " + noPrice + ", over limit " + costly);
+        if (sample == null) { say(mc, "The menu looked empty"); return; }
+        for (Text line : sample.getTooltip(Item.TooltipContext.create(mc.world), mc.player, TooltipType.BASIC))
+            say(mc, "tooltip [" + line.getString() + "]");
+    }
+
     int count(MinecraftClient mc, Item item) {
         int n = 0;
         for (ItemStack st : mc.player.getInventory().getMainStacks()) if (st.isOf(item)) n += st.getCount();
@@ -487,8 +509,10 @@ public class AutoPrinter implements ClientModInitializer {
     long price(MinecraftClient mc, ItemStack st) {
         var lines = st.getTooltip(Item.TooltipContext.create(mc.world), mc.player, TooltipType.BASIC);
         for (int i = lines.size() - 1; i >= 0; i--) {
-            Matcher m = PRICE.matcher(lines.get(i).getString());
-            if (!m.matches()) continue;
+            String line = lines.get(i).getString().replaceAll("\u00a7.", "").replace('\u00a0', ' ');
+            if (line.toLowerCase().contains("worth")) continue; // item value, not the asking price
+            Matcher m = PRICE.matcher(line);
+            if (!m.find()) continue;
             double v = Double.parseDouble(m.group(1).replace(",", ""));
             v *= switch (m.group(2).toUpperCase()) { case "K" -> 1e3; case "M" -> 1e6; case "B" -> 1e9; case "T" -> 1e12; default -> 1; };
             return Math.round(v);
