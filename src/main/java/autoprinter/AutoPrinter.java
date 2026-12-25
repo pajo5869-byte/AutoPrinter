@@ -43,6 +43,10 @@ public class AutoPrinter implements ClientModInitializer {
     boolean running, autoConfirm, clickedConfirm, openGui;
     KeyBinding key;
     long maxEach = 0, budget = 0, spent = 0, pending = 0;
+    BlockPos min, max;
+    final Set<BlockPos> skipped = new HashSet<>();
+    boolean retried;
+    boolean clearing;
     int ticks, wait, buyStage, buyFails;
     Item buying;
     BlockPos target;
@@ -67,7 +71,9 @@ public class AutoPrinter implements ClientModInitializer {
 
     void start(MinecraftClient mc) {
         running = true; buyStage = 0; buyFails = 0; target = null; path.clear(); aim = 0;
-        say(mc, "Started. Max each $" + maxEach + ", budget $" + budget);
+        if (!findBounds(mc)) { stop(mc, "Can't start: no schematic blocks found within 48 blocks. Load it, create a placement, enable rendering, stand close"); return; }
+        clearing = true; skipped.clear(); retried = false;
+        say(mc, "Started: clearing " + min.toShortString() + " to " + max.toShortString() + ". Max each $" + maxEach + ", budget $" + budget);
     }
 
     void stop(MinecraftClient mc, String why) {
@@ -100,14 +106,20 @@ public class AutoPrinter implements ClientModInitializer {
         var schematic = SchematicWorldHandler.getSchematicWorld();
         if (schematic == null) { stop(mc, "No schematic placement loaded"); return; }
 
+        if (clearing) { clear(mc); return; }
+
         if (target == null || !needed(mc, target)) {
             release(mc);
             target = findTarget(mc);
             targetSince = ticks; path.clear(); aim = 0;
-            if (!running) return;
-            if (target == null) { stop(mc, "Nothing left to place nearby"); return; }
+            if (!running || clearing) { target = null; return; }
+            if (target == null) {
+                if (!skipped.isEmpty() && !retried) { retried = true; skipped.clear(); clearing = true; say(mc, "Retrying skipped blocks"); }
+                else stop(mc, "Finished. Blocks skipped: " + skipped.size());
+                return;
+            }
         }
-        if (ticks - targetSince > 400) { stop(mc, "Can't finish block at " + target.toShortString()); return; }
+        if (ticks - targetSince > 400) { giveUp(mc); return; }
 
         BlockState want = schematic.getBlockState(target);
         Item item = want.getBlock().asItem();
@@ -152,7 +164,13 @@ public class AutoPrinter implements ClientModInitializer {
             }
         }
         mc.player.setYaw(oldYaw); mc.player.setPitch(oldPitch);
-        stop(mc, "Can't get the right direction/support at " + target.toShortString());
+        giveUp(mc);
+    }
+
+    void look(MinecraftClient mc, Vec3d p) {
+        Vec3d d = p.subtract(mc.player.getEyePos());
+        mc.player.setYaw((float) Math.toDegrees(Math.atan2(d.z, d.x)) - 90f);
+        mc.player.setPitch((float) -Math.toDegrees(Math.atan2(d.y, Math.hypot(d.x, d.z))));
     }
 
     boolean sameDirection(BlockState want, BlockState got) {
@@ -226,7 +244,7 @@ public class AutoPrinter implements ClientModInitializer {
             path = findPath(mc);
             if (path.isEmpty()) {
                 // already in the right block but still falling/settling is fine
-                if (!inReach(mc.player.getBlockPos(), target)) stop(mc, "No path to " + target.toShortString());
+                if (!inReach(mc.player.getBlockPos(), target)) giveUp(mc);
                 return;
             }
         }
@@ -242,9 +260,74 @@ public class AutoPrinter implements ClientModInitializer {
         mc.options.jumpKey.setPressed(mc.player.isOnGround() && (gap || next.getY() > pos.y + 0.6));
     }
 
+    // The area is the box around every schematic block near the player
+    boolean findBounds(MinecraftClient mc) {
+        var schematic = SchematicWorldHandler.getSchematicWorld();
+        if (schematic == null) return false;
+        BlockPos me = mc.player.getBlockPos();
+        int x1 = Integer.MAX_VALUE, y1 = x1, z1 = x1, x2 = Integer.MIN_VALUE, y2 = x2, z2 = x2;
+        for (BlockPos p : BlockPos.iterate(me.add(-48, -32, -48), me.add(48, 64, 48))) {
+            if (schematic.getBlockState(p).isAir()) continue;
+            x1 = Math.min(x1, p.getX()); y1 = Math.min(y1, p.getY()); z1 = Math.min(z1, p.getZ());
+            x2 = Math.max(x2, p.getX()); y2 = Math.max(y2, p.getY()); z2 = Math.max(z2, p.getZ());
+        }
+        if (x1 > x2) return false;
+        min = new BlockPos(x1, y1, z1); max = new BlockPos(x2, y2, z2);
+        return true;
+    }
+
+    boolean obstacle(MinecraftClient mc, BlockPos p) {
+        BlockState got = mc.world.getBlockState(p);
+        if (skipped.contains(p) || got.isReplaceable() || got.getHardness(mc.world, p) < 0) return false;
+        BlockState want = SchematicWorldHandler.getSchematicWorld().getBlockState(p);
+        return !got.isOf(want.getBlock()) || !sameDirection(want, got);
+    }
+
+    // Breaks everything in the area that doesn't match the schematic, top layer first
+    void clear(MinecraftClient mc) {
+        BlockPos me = mc.player.getBlockPos();
+        if (target == null || !obstacle(mc, target)) {
+            release(mc);
+            target = null; path.clear(); targetSince = ticks;
+            for (int y = max.getY(); y >= min.getY() && target == null; y--)
+                for (BlockPos p : BlockPos.iterate(new BlockPos(min.getX(), y, min.getZ()), new BlockPos(max.getX(), y, max.getZ()))) {
+                    if (!obstacle(mc, p)) continue;
+                    if (target == null || p.getSquaredDistance(me) < target.getSquaredDistance(me)) target = p.toImmutable();
+                }
+            if (target == null) { clearing = false; say(mc, "Area clear, building"); return; }
+        }
+        // never break chests, spawners and other block entities
+        if (mc.world.getBlockEntity(target) != null) { giveUp(mc); return; }
+        if (ticks - targetSince > 600) { giveUp(mc); return; }
+        if (target.equals(me.down()) || !inReach(me, target)) {
+            if (target.equals(me.down())) { // step off the block before breaking it
+                for (Direction d : Direction.Type.HORIZONTAL)
+                    if (stand(mc, me.offset(d))) { path = new ArrayList<>(List.of(me.offset(d))); break; }
+                if (path.isEmpty()) { giveUp(mc); return; }
+            }
+            move(mc); return;
+        }
+        release(mc);
+        BlockState state = mc.world.getBlockState(target);
+        var inv = mc.player.getInventory();
+        int best = inv.getSelectedSlot();
+        for (int i = 0; i < 9; i++)
+            if (inv.getStack(i).getMiningSpeedMultiplier(state) > inv.getStack(best).getMiningSpeedMultiplier(state)) best = i;
+        inv.setSelectedSlot(best);
+        look(mc, Vec3d.ofCenter(target));
+        mc.interactionManager.updateBlockBreakingProgress(target, Direction.UP);
+        mc.player.swingHand(Hand.MAIN_HAND);
+    }
+
+    void giveUp(MinecraftClient mc) {
+        say(mc, "Skipping " + target.toShortString());
+        skipped.add(target); target = null; path.clear(); aim = 0;
+        release(mc);
+    }
+
     boolean needed(MinecraftClient mc, BlockPos pos) {
         BlockState want = SchematicWorldHandler.getSchematicWorld().getBlockState(pos);
-        if (want.isAir() || want.getBlock().asItem() == Items.AIR) return false;
+        if (skipped.contains(pos) || want.isAir() || want.getBlock().asItem() == Items.AIR) return false;
         BlockState got = mc.world.getBlockState(pos);
         if (got.isReplaceable()) return true;
         return got.isOf(want.getBlock()) && want.getBlock() instanceof SlabBlock
@@ -255,11 +338,11 @@ public class AutoPrinter implements ClientModInitializer {
     BlockPos findTarget(MinecraftClient mc) {
         var schematic = SchematicWorldHandler.getSchematicWorld();
         BlockPos me = mc.player.getBlockPos();
-        for (int y = me.getY() - 12; y <= me.getY() + 12; y++) {
+        for (int y = min.getY(); y <= max.getY(); y++) {
             BlockPos best = null;
             boolean unfinished = false;
-            for (BlockPos p : BlockPos.iterate(new BlockPos(me.getX() - 24, y, me.getZ() - 24),
-                                               new BlockPos(me.getX() + 24, y, me.getZ() + 24))) {
+            for (BlockPos p : BlockPos.iterate(new BlockPos(min.getX(), y, min.getZ()),
+                                               new BlockPos(max.getX(), y, max.getZ()))) {
                 BlockState want = schematic.getBlockState(p);
                 if (want.isAir()) continue;
                 if (needed(mc, p)) {
@@ -269,15 +352,16 @@ public class AutoPrinter implements ClientModInitializer {
                     if (supported && (best == null || p.getSquaredDistance(me) < best.getSquaredDistance(me))) best = p.toImmutable();
                 } else {
                     BlockState got = mc.world.getBlockState(p);
-                    if (want.getBlock().asItem() != Items.AIR && (!got.isOf(want.getBlock()) || !sameDirection(want, got))) {
-                        stop(mc, "Wrong block/direction at " + p.toShortString() + ", break it and restart");
+                    if (!skipped.contains(p) && want.getBlock().asItem() != Items.AIR && (!got.isOf(want.getBlock()) || !sameDirection(want, got))) {
+                        clearing = true; // go back and break it
                         return null;
                     }
                 }
             }
             if (unfinished) {
-                if (best == null) stop(mc, "Layer y=" + y + " has blocks with nothing to place against");
-                return best;
+                if (best != null) return best;
+                for (BlockPos p : BlockPos.iterate(new BlockPos(min.getX(), y, min.getZ()), new BlockPos(max.getX(), y, max.getZ())))
+                    if (needed(mc, p)) skipped.add(p.toImmutable()); // nothing to place against, retry at the end
             }
         }
         return null;
