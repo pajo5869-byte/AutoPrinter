@@ -1,0 +1,389 @@
+package autoprinter;
+
+import com.mojang.brigadier.arguments.LongArgumentType;
+import fi.dy.masa.litematica.world.SchematicWorldHandler;
+import net.fabricmc.api.ClientModInitializer;
+import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+import net.minecraft.block.BlockState;
+import net.minecraft.client.MinecraftClient;
+import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
+import net.minecraft.client.option.KeyBinding;
+import net.minecraft.client.gui.widget.ButtonWidget;
+import org.lwjgl.glfw.GLFW;
+import net.minecraft.client.gui.ParentElement;
+import net.minecraft.client.input.KeyInput;
+import net.minecraft.util.Identifier;
+import net.minecraft.client.gui.screen.ingame.HandledScreen;
+import net.minecraft.item.Item;
+import net.minecraft.item.ItemStack;
+import net.minecraft.item.Items;
+import net.minecraft.item.tooltip.TooltipType;
+import net.minecraft.screen.GenericContainerScreenHandler;
+import net.minecraft.screen.slot.SlotActionType;
+import net.minecraft.text.Text;
+import net.minecraft.util.Hand;
+import net.minecraft.util.hit.BlockHitResult;
+import net.minecraft.util.math.*;
+
+import net.minecraft.block.SlabBlock;
+import net.minecraft.block.enums.SlabType;
+import net.minecraft.item.ItemPlacementContext;
+import net.minecraft.state.property.Property;
+import java.util.*;
+import java.util.regex.*;
+
+import static net.fabricmc.fabric.api.client.command.v2.ClientCommandManager.*;
+
+public class AutoPrinter implements ClientModInitializer {
+    static final int SCAN = 16;
+    static final double REACH = 4.3;
+    static final Pattern PRICE = Pattern.compile("^\\s*\\$\\s*([\\d,]+(?:\\.\\d+)?)\\s*([KMBT]?)\\s*$", Pattern.CASE_INSENSITIVE);
+
+    boolean running, autoConfirm, clickedConfirm, openGui;
+    KeyBinding key;
+    long maxEach = 0, budget = 0, spent = 0, pending = 0;
+    int ticks, wait, buyStage, buyFails;
+    Item buying;
+    BlockPos target;
+    int targetSince, aim, have;
+    List<BlockPos> path = new ArrayList<>();
+
+    @Override
+    public void onInitializeClient() {
+        ClientCommandRegistrationCallback.EVENT.register((d, r) -> d.register(literal("printer")
+            .then(literal("start").executes(c -> { start(c.getSource().getClient()); return 1; }))
+            .then(literal("stop").executes(c -> { stop(c.getSource().getClient(), "Stopped"); return 1; }))
+            .then(literal("maxprice").then(argument("each", LongArgumentType.longArg(0)).executes(c -> {
+                maxEach = LongArgumentType.getLong(c, "each"); return 1; })))
+            .then(literal("budget").then(argument("total", LongArgumentType.longArg(0)).executes(c -> {
+                budget = LongArgumentType.getLong(c, "total"); spent = 0; return 1; })))));
+        key = KeyBindingHelper.registerKeyBinding(new KeyBinding("Open AutoPrinter", GLFW.GLFW_KEY_P,
+            KeyBinding.Category.create(Identifier.of("autoprinter", "main"))));
+        ClientCommandRegistrationCallback.EVENT.register((d, r) -> d.register(literal("printergui")
+            .executes(c -> { openGui = true; return 1; })));
+        ClientTickEvents.END_CLIENT_TICK.register(this::tick);
+    }
+
+    void start(MinecraftClient mc) {
+        running = true; buyStage = 0; buyFails = 0; target = null; path.clear(); aim = 0;
+        say(mc, "Started. Max each $" + maxEach + ", budget $" + budget);
+    }
+
+    void stop(MinecraftClient mc, String why) {
+        running = false;
+        release(mc);
+        say(mc, why);
+    }
+
+    void say(MinecraftClient mc, String s) {
+        if (mc.player != null) mc.player.sendMessage(Text.literal("[Printer] " + s), false);
+    }
+
+    void release(MinecraftClient mc) {
+        mc.options.forwardKey.setPressed(false);
+        mc.options.jumpKey.setPressed(false);
+        mc.options.sprintKey.setPressed(false);
+        mc.options.sneakKey.setPressed(false);
+    }
+
+    void tick(MinecraftClient mc) {
+        ticks++;
+        while (key.wasPressed()) openGui = true;
+        if (openGui && mc.currentScreen == null && mc.player != null) { openGui = false; release(mc); mc.setScreen(new PrinterScreen(this)); return; }
+        if (!running) return;
+        if (mc.player == null || mc.world == null) { running = false; release(mc); return; }
+        if (wait > 0) { wait--; return; }
+        if (buyStage > 0) { buy(mc); return; }
+        if (mc.currentScreen != null) { release(mc); return; }
+
+        var schematic = SchematicWorldHandler.getSchematicWorld();
+        if (schematic == null) { stop(mc, "No schematic placement loaded"); return; }
+
+        if (target == null || !needed(mc, target)) {
+            release(mc);
+            target = findTarget(mc);
+            targetSince = ticks; path.clear(); aim = 0;
+            if (!running) return;
+            if (target == null) { stop(mc, "Nothing left to place nearby"); return; }
+        }
+        if (ticks - targetSince > 400) { stop(mc, "Can't finish block at " + target.toShortString()); return; }
+
+        BlockState want = schematic.getBlockState(target);
+        Item item = want.getBlock().asItem();
+        int slot = find(mc, item);
+        if (slot < 0) { release(mc); buying = item; buyStage = 1; buy(mc); return; }
+
+        if (!inReach(mc.player.getBlockPos(), target) || !mc.player.isOnGround()) { move(mc); return; }
+        release(mc);
+        if (slot > 8) {
+            mc.interactionManager.clickSlot(mc.player.playerScreenHandler.syncId, slot, 8, SlotActionType.SWAP, mc.player);
+            wait = 3; return;
+        }
+        mc.player.getInventory().setSelectedSlot(slot);
+        place(mc, want);
+    }
+
+    // Tries every support face, hit height and look direction until the game predicts the wanted orientation.
+    void place(MinecraftClient mc, BlockState want) {
+        mc.options.sneakKey.setPressed(true); // so clicking chests etc. places instead of opening
+        float oldYaw = mc.player.getYaw(), oldPitch = mc.player.getPitch();
+        boolean topUp = mc.world.getBlockState(target).isOf(want.getBlock()); // second half of a double slab
+        for (Direction side : Direction.values()) {
+            BlockPos support = topUp ? target : target.offset(side);
+            if (mc.world.getBlockState(support).isReplaceable()) continue;
+            Direction face = side.getOpposite();
+            for (double dy : new double[]{-0.25, 0.25}) {
+                Vec3d hit = topUp ? Vec3d.ofCenter(target)
+                    : Vec3d.ofCenter(support).add(Vec3d.of(face.getVector()).multiply(0.5))
+                        .add(0, face.getAxis().isHorizontal() ? dy : 0, 0);
+                BlockHitResult result = new BlockHitResult(hit, topUp ? Direction.UP : face, support, false);
+                for (float yaw : new float[]{0, 90, 180, -90}) for (float pitch : new float[]{0, 75, -75}) {
+                    mc.player.setYaw(yaw); mc.player.setPitch(pitch);
+                    var ctx = new ItemPlacementContext(mc.player, Hand.MAIN_HAND, mc.player.getMainHandStack(), result);
+                    BlockState got = want.getBlock().getPlacementState(ctx);
+                    if (got == null || !(topUp || sameDirection(want, got))) continue;
+                    if (aim++ < 3) { wait = 1; return; } // let the server receive the rotation first
+                    mc.interactionManager.interactBlock(mc.player, Hand.MAIN_HAND, result);
+                    mc.player.swingHand(Hand.MAIN_HAND);
+                    aim = 0; wait = 5;
+                    return;
+                }
+            }
+        }
+        mc.player.setYaw(oldYaw); mc.player.setPitch(oldPitch);
+        stop(mc, "Can't get the right direction/support at " + target.toShortString());
+    }
+
+    boolean sameDirection(BlockState want, BlockState got) {
+        for (Property<?> p : want.getProperties()) {
+            String n = p.getName();
+            if (!List.of("facing", "axis", "half", "type", "face", "hinge", "rotation").contains(n)) continue;
+            if (n.equals("type") && want.getBlock() instanceof SlabBlock && want.get(SlabBlock.TYPE) == SlabType.DOUBLE) continue;
+            if (!got.contains(p) || !got.get(p).equals(want.get(p))) return false;
+        }
+        return true;
+    }
+
+    boolean inReach(BlockPos feet, BlockPos t) {
+        if (t.equals(feet) || t.equals(feet.up())) return false;
+        return Vec3d.ofBottomCenter(feet).add(0, 1.62, 0).distanceTo(Vec3d.ofCenter(t)) <= REACH;
+    }
+
+    boolean open(MinecraftClient mc, BlockPos p) {
+        return mc.world.getBlockState(p).getCollisionShape(mc.world, p).isEmpty()
+            && mc.world.getFluidState(p).isEmpty();
+    }
+
+    boolean stand(MinecraftClient mc, BlockPos p) {
+        return open(mc, p) && open(mc, p.up()) && !open(mc, p.down());
+    }
+
+    // A* over standable blocks: walk, jump up 1, drop up to 3, sprint-jump gaps of 1-2.
+    List<BlockPos> findPath(MinecraftClient mc) {
+        BlockPos from = mc.player.getBlockPos();
+        record Node(BlockPos pos, double cost, double score) {}
+        var queue = new PriorityQueue<Node>(Comparator.comparingDouble(Node::score));
+        Map<BlockPos, BlockPos> parent = new HashMap<>();
+        Map<BlockPos, Double> cost = new HashMap<>();
+        queue.add(new Node(from, 0, 0)); cost.put(from, 0.0);
+        for (int n = 0; n < 4000 && !queue.isEmpty(); n++) {
+            Node node = queue.poll();
+            BlockPos c = node.pos();
+            if (inReach(c, target)) {
+                LinkedList<BlockPos> out = new LinkedList<>();
+                for (BlockPos p = c; !p.equals(from); p = parent.get(p)) out.addFirst(p);
+                return out;
+            }
+            for (Direction d : Direction.Type.HORIZONTAL) {
+                for (int len = 1; len <= 3; len++) {
+                    BlockPos flat = c.offset(d, len);
+                    for (int dy = 1; dy >= -3; dy--) {
+                        BlockPos next = flat.up(dy);
+                        if (!stand(mc, next) || (len > 1 && dy != 0)) continue;
+                        if (dy == 1 && !open(mc, c.up(2))) continue;
+                        boolean clear = true;
+                        if (dy < 0) for (int y = dy + 1; y <= 1; y++) clear &= open(mc, flat.up(y));
+                        for (int i = 1; i < len; i++)
+                            for (int y = 0; y <= 2; y++) clear &= open(mc, c.offset(d, i).up(y));
+                        if (!clear) continue;
+                        double g = node.cost() + len + Math.abs(dy) * 0.5 + (len > 1 ? 2 : 0);
+                        if (g < cost.getOrDefault(next, Double.MAX_VALUE)) {
+                            cost.put(next, g); parent.put(next, c);
+                            queue.add(new Node(next, g, g + Math.sqrt(next.getSquaredDistance(target))));
+                        }
+                    }
+                }
+            }
+        }
+        return new ArrayList<>();
+    }
+
+    void move(MinecraftClient mc) {
+        release(mc);
+        if (path.isEmpty() || ticks % 60 == 0) {
+            if (!mc.player.isOnGround()) return;
+            path = findPath(mc);
+            if (path.isEmpty()) {
+                // already in the right block but still falling/settling is fine
+                if (!inReach(mc.player.getBlockPos(), target)) stop(mc, "No path to " + target.toShortString());
+                return;
+            }
+        }
+        BlockPos next = path.get(0);
+        Vec3d goal = Vec3d.ofBottomCenter(next), pos = mc.player.getEntityPos();
+        double dist = Math.hypot(goal.x - pos.x, goal.z - pos.z);
+        if (dist < 0.3 && Math.abs(goal.y - pos.y) < 0.6 && mc.player.isOnGround()) { path.remove(0); return; }
+        look(mc, new Vec3d(goal.x, mc.player.getEyeY(), goal.z));
+        mc.options.forwardKey.setPressed(true);
+        boolean gap = dist > 1.4 && Math.abs(next.getY() - mc.player.getBlockY()) == 0
+            && open(mc, BlockPos.ofFloored(pos.add(mc.player.getRotationVector().multiply(0.6)).add(0, -0.5, 0)));
+        mc.options.sprintKey.setPressed(gap || dist > 2);
+        mc.options.jumpKey.setPressed(mc.player.isOnGround() && (gap || next.getY() > pos.y + 0.6));
+    }
+
+    boolean needed(MinecraftClient mc, BlockPos pos) {
+        BlockState want = SchematicWorldHandler.getSchematicWorld().getBlockState(pos);
+        if (want.isAir() || want.getBlock().asItem() == Items.AIR) return false;
+        BlockState got = mc.world.getBlockState(pos);
+        if (got.isReplaceable()) return true;
+        return got.isOf(want.getBlock()) && want.getBlock() instanceof SlabBlock
+            && want.get(SlabBlock.TYPE) == SlabType.DOUBLE && got.get(SlabBlock.TYPE) != SlabType.DOUBLE;
+    }
+
+    // Lowest unfinished layer only; a wrong block in a layer stops the build before going higher.
+    BlockPos findTarget(MinecraftClient mc) {
+        var schematic = SchematicWorldHandler.getSchematicWorld();
+        BlockPos me = mc.player.getBlockPos();
+        for (int y = me.getY() - 12; y <= me.getY() + 12; y++) {
+            BlockPos best = null;
+            boolean unfinished = false;
+            for (BlockPos p : BlockPos.iterate(new BlockPos(me.getX() - 24, y, me.getZ() - 24),
+                                               new BlockPos(me.getX() + 24, y, me.getZ() + 24))) {
+                BlockState want = schematic.getBlockState(p);
+                if (want.isAir()) continue;
+                if (needed(mc, p)) {
+                    unfinished = true;
+                    boolean supported = !mc.world.getBlockState(p).isReplaceable();
+                    for (Direction d : Direction.values()) supported |= !mc.world.getBlockState(p.offset(d)).isReplaceable();
+                    if (supported && (best == null || p.getSquaredDistance(me) < best.getSquaredDistance(me))) best = p.toImmutable();
+                } else {
+                    BlockState got = mc.world.getBlockState(p);
+                    if (want.getBlock().asItem() != Items.AIR && (!got.isOf(want.getBlock()) || !sameDirection(want, got))) {
+                        stop(mc, "Wrong block/direction at " + p.toShortString() + ", break it and restart");
+                        return null;
+                    }
+                }
+            }
+            if (unfinished) {
+                if (best == null) stop(mc, "Layer y=" + y + " has blocks with nothing to place against");
+                return best;
+            }
+        }
+        return null;
+    }
+
+    int find(MinecraftClient mc, Item item) {
+        var inv = mc.player.getInventory().getMainStacks();
+        for (int i = 0; i < inv.size(); i++) if (inv.get(i).isOf(item)) return i;
+        return -1;
+    }
+
+    // 1: send /ah, 2: click cheapest listing (buys instantly), 3: wait for the item
+    void buy(MinecraftClient mc) {
+        if (buyStage == 1) {
+            if (maxEach <= 0 || budget <= 0) { stop(mc, "Set /printer maxprice and /printer budget first"); return; }
+            if (mc.player.getInventory().getEmptySlot() < 0) { stop(mc, "Inventory full"); return; }
+            mc.player.networkHandler.sendChatCommand("ah " + buying.getName().getString());
+            buyStage = 2; wait = 30;
+        } else if (buyStage == 2) {
+            if (!(mc.currentScreen instanceof HandledScreen<?> hs)
+                || !(hs.getScreenHandler() instanceof GenericContainerScreenHandler h)) { failBuy(mc, "AH did not open"); return; }
+            int bestSlot = -1; double bestEach = Double.MAX_VALUE; long bestTotal = 0;
+            for (int i = 0; i < h.getRows() * 9; i++) {
+                ItemStack st = h.getSlot(i).getStack();
+                if (!st.isOf(buying)) continue;
+                long total = price(mc, st);
+                if (total <= 0) continue;
+                double each = (double) total / st.getCount();
+                if (each <= maxEach && spent + total <= budget && each < bestEach) {
+                    bestEach = each; bestSlot = i; bestTotal = total;
+                }
+            }
+            if (bestSlot < 0) { failBuy(mc, "No listing within limits for " + buying.getName().getString()); return; }
+            have = count(mc, buying);
+            spent += bestTotal; // the click buys immediately, so count it now
+            mc.interactionManager.clickSlot(h.syncId, bestSlot, 0, SlotActionType.PICKUP, mc.player);
+            buyStage = 3; clickedConfirm = false; wait = 30; pending = ticks;
+        } else {
+            if (count(mc, buying) > have) {
+                if (mc.currentScreen != null) mc.player.closeHandledScreen();
+                buyFails = 0; buyStage = 0; wait = 10;
+            } else if (autoConfirm && !clickedConfirm && confirm(mc)) {
+                clickedConfirm = true; wait = 20;
+            } else if (ticks - pending > 600) {
+                stop(mc, "Purchase not confirmed. Check your balance/inventory before restarting");
+            } else {
+                if (ticks - pending < 40) say(mc, "Waiting for item. If \"Are you sure?\" shows, click Yes yourself");
+                wait = 20;
+            }
+        }
+    }
+
+    // Clicks a Yes/Confirm button or slot, if one is showing
+    boolean confirm(MinecraftClient mc) {
+        if (mc.currentScreen == null) return false;
+        if (pressYes(mc.currentScreen)) return true;
+        if (mc.currentScreen instanceof HandledScreen<?> hs) {
+            var h = hs.getScreenHandler();
+            for (int i = 0; i < h.slots.size() - 36; i++)
+                if (isYes(h.getSlot(i).getStack().getName())) {
+                    mc.interactionManager.clickSlot(h.syncId, i, 0, SlotActionType.PICKUP, mc.player);
+                    return true;
+                }
+        }
+        return false;
+    }
+
+    // Dialog buttons sit inside nested containers, so search the whole tree
+    boolean pressYes(ParentElement parent) {
+        for (var child : parent.children()) {
+            if (child instanceof ButtonWidget b && isYes(b.getMessage())) {
+                b.onPress(new KeyInput(GLFW.GLFW_KEY_ENTER, 0, 0)); return true;
+            }
+            if (child instanceof ParentElement p && pressYes(p)) return true;
+        }
+        return false;
+    }
+
+    boolean isYes(Text t) {
+        String s = t.getString().trim().toLowerCase();
+        return s.equals("yes") || s.equals("confirm");
+    }
+
+    int count(MinecraftClient mc, Item item) {
+        int n = 0;
+        for (ItemStack st : mc.player.getInventory().getMainStacks()) if (st.isOf(item)) n += st.getCount();
+        return n;
+    }
+
+    void failBuy(MinecraftClient mc, String why) {
+        if (mc.currentScreen != null) mc.player.closeHandledScreen();
+        buyStage = 0; wait = 100;
+        say(mc, why);
+        if (++buyFails >= 3) stop(mc, "Stopped after 3 failed buys");
+    }
+
+    // Price is a bare line near the bottom of the tooltip, e.g. "$ 323M" or "$10"
+    long price(MinecraftClient mc, ItemStack st) {
+        var lines = st.getTooltip(Item.TooltipContext.create(mc.world), mc.player, TooltipType.BASIC);
+        for (int i = lines.size() - 1; i >= 0; i--) {
+            Matcher m = PRICE.matcher(lines.get(i).getString());
+            if (!m.matches()) continue;
+            double v = Double.parseDouble(m.group(1).replace(",", ""));
+            v *= switch (m.group(2).toUpperCase()) { case "K" -> 1e3; case "M" -> 1e6; case "B" -> 1e9; case "T" -> 1e12; default -> 1; };
+            return Math.round(v);
+        }
+        return -1;
+    }
+}

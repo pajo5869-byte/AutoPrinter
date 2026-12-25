@@ -1,0 +1,4 @@
+{ "schemaVersion": 1, "id": "autoprinter", "version": "1.0.0", "name": "AutoPrinter",
+  "environment": "client",
+  "entrypoints": { "client": ["autoprinter.AutoPrinter"] },
+  "depends": { "minecraft": "1.21.11", "fabric-api": "*", "litematica": "*" } }
