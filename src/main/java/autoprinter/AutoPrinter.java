@@ -7,6 +7,8 @@ import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallba
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.minecraft.block.BlockState;
 import net.minecraft.client.MinecraftClient;
+import net.minecraft.world.RaycastContext;
+import net.minecraft.util.hit.HitResult;
 import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
 import net.minecraft.client.option.KeyBinding;
 import net.minecraft.client.gui.widget.ButtonWidget;
@@ -129,6 +131,13 @@ public class AutoPrinter implements ClientModInitializer {
 
         if (!inReach(mc.player.getBlockPos(), target) || !mc.player.isOnGround()) { move(mc); return; }
         release(mc);
+        Vec3d mid = Vec3d.ofBottomCenter(mc.player.getBlockPos());
+        if (Math.hypot(mid.x - mc.player.getX(), mid.z - mc.player.getZ()) > 0.25) {
+            look(mc, new Vec3d(mid.x, mc.player.getEyeY(), mid.z));
+            mc.options.sneakKey.setPressed(true);
+            mc.options.forwardKey.setPressed(true);
+            return;
+        }
         if (slot > 8) {
             mc.interactionManager.clickSlot(mc.player.playerScreenHandler.syncId, slot, 8, SlotActionType.SWAP, mc.player);
             wait = 3; return;
@@ -152,6 +161,7 @@ public class AutoPrinter implements ClientModInitializer {
                 Vec3d hit = topUp ? Vec3d.ofCenter(target)
                     : Vec3d.ofCenter(support).add(Vec3d.of(face.getVector()).multiply(0.5))
                         .add(0, face.getAxis().isHorizontal() ? dy : 0, 0);
+                if (!sees(mc.player.getEyePos(), support, hit, topUp ? null : face)) continue;
                 BlockHitResult result = new BlockHitResult(hit, topUp ? Direction.UP : face, support, false);
                 for (float yaw : direct ? new float[]{0} : new float[]{0, 90, 180, -90})
                 for (float pitch : direct ? new float[]{0} : new float[]{0, 75, -75}) {
@@ -190,7 +200,29 @@ public class AutoPrinter implements ClientModInitializer {
 
     boolean inReach(BlockPos feet, BlockPos t) {
         if (t.equals(feet) || t.equals(feet.up())) return false;
-        return Vec3d.ofBottomCenter(feet).add(0, 1.62, 0).distanceTo(Vec3d.ofCenter(t)) <= REACH;
+        Vec3d eye = Vec3d.ofBottomCenter(feet).add(0, 1.62, 0);
+        if (eye.distanceTo(Vec3d.ofCenter(t)) > REACH) return false;
+        // must also have a clear view from there, otherwise keep walking
+        var world = MinecraftClient.getInstance().world;
+        boolean solid = !world.getBlockState(t).isReplaceable();
+        for (Direction side : Direction.values()) {
+            BlockPos block = solid ? t : t.offset(side);
+            if (world.getBlockState(block).isReplaceable()) continue;
+            Direction face = solid ? side : side.getOpposite();
+            Vec3d point = Vec3d.ofCenter(block).add(Vec3d.of(face.getVector()).multiply(0.5));
+            if (sees(eye, block, point, face)) return true;
+        }
+        return false;
+    }
+
+    // True if a ray from the eye reaches this block (and face) before anything else
+    boolean sees(Vec3d eye, BlockPos block, Vec3d point, Direction face) {
+        var mc = MinecraftClient.getInstance();
+        Vec3d end = point.add(point.subtract(eye).normalize().multiply(0.05));
+        BlockHitResult r = mc.world.raycast(new RaycastContext(eye, end,
+            RaycastContext.ShapeType.OUTLINE, RaycastContext.FluidHandling.NONE, mc.player));
+        return r.getType() == HitResult.Type.BLOCK && r.getBlockPos().equals(block)
+            && (face == null || r.getSide() == face);
     }
 
     boolean open(MinecraftClient mc, BlockPos p) {
