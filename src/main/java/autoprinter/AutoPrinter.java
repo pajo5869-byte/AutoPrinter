@@ -88,6 +88,7 @@ public class AutoPrinter implements ClientModInitializer {
 
     void release(MinecraftClient mc) {
         mc.options.forwardKey.setPressed(false);
+        mc.options.attackKey.setPressed(false);
         mc.options.jumpKey.setPressed(false);
         mc.options.sprintKey.setPressed(false);
         mc.options.sneakKey.setPressed(false);
@@ -315,8 +316,16 @@ public class AutoPrinter implements ClientModInitializer {
             if (inv.getStack(i).getMiningSpeedMultiplier(state) > inv.getStack(best).getMiningSpeedMultiplier(state)) best = i;
         inv.setSelectedSlot(best);
         look(mc, Vec3d.ofCenter(target));
-        mc.interactionManager.updateBlockBreakingProgress(target, Direction.UP);
-        mc.player.swingHand(Hand.MAIN_HAND);
+        // Hold left click while the crosshair is on a block that should go; the game does the mining
+        if (mc.crosshairTarget instanceof BlockHitResult hit && obstacle(mc, hit.getBlockPos())
+            && inside(hit.getBlockPos()) && !hit.getBlockPos().equals(me.down())
+            && mc.world.getBlockEntity(hit.getBlockPos()) == null)
+            mc.options.attackKey.setPressed(true);
+    }
+
+    boolean inside(BlockPos p) {
+        return p.getX() >= min.getX() && p.getX() <= max.getX() && p.getY() >= min.getY()
+            && p.getY() <= max.getY() && p.getZ() >= min.getZ() && p.getZ() <= max.getZ();
     }
 
     void giveUp(MinecraftClient mc) {
