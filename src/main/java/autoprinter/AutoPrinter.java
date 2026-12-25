@@ -392,18 +392,20 @@ public class AutoPrinter implements ClientModInitializer {
         } else if (buyStage == 2) {
             if (!(mc.currentScreen instanceof HandledScreen<?> hs)
                 || !(hs.getScreenHandler() instanceof GenericContainerScreenHandler h)) { failBuy(mc, "AH did not open"); return; }
-            int bestSlot = -1; double bestEach = Double.MAX_VALUE; long bestTotal = 0;
+            int bestSlot = -1; long bestTotal = Long.MAX_VALUE;
+            int need = needCount(mc, buying);
             for (int i = 0; i < h.getRows() * 9; i++) {
                 ItemStack st = h.getSlot(i).getStack();
-                if (!st.isOf(buying)) continue;
+                if (!st.isOf(buying) || st.getCount() < need) continue;
                 long total = price(mc, st);
                 if (total <= 0) continue;
                 double each = (double) total / st.getCount();
-                if (each <= maxEach && spent + total <= budget && each < bestEach) {
-                    bestEach = each; bestSlot = i; bestTotal = total;
+                // cheapest total price among listings that are big enough
+                if (each <= maxEach && spent + total <= budget && total < bestTotal) {
+                    bestSlot = i; bestTotal = total;
                 }
             }
-            if (bestSlot < 0) { failBuy(mc, "No listing within limits for " + buying.getName().getString()); return; }
+            if (bestSlot < 0) { failBuy(mc, "No listing of " + need + "+ within limits for " + buying.getName().getString()); return; }
             have = count(mc, buying);
             spent += bestTotal; // the click buys immediately, so count it now
             mc.interactionManager.clickSlot(h.syncId, bestSlot, 0, SlotActionType.PICKUP, mc.player);
@@ -452,6 +454,20 @@ public class AutoPrinter implements ClientModInitializer {
     boolean isYes(Text t) {
         String s = t.getString().trim().toLowerCase();
         return s.equals("yes") || s.equals("confirm");
+    }
+
+    // How many of this item the schematic still needs, up to one stack
+    int needCount(MinecraftClient mc, Item item) {
+        var schematic = SchematicWorldHandler.getSchematicWorld();
+        int max64 = item.getMaxCount(), n = 0;
+        for (BlockPos p : BlockPos.iterate(min, max)) {
+            BlockState want = schematic.getBlockState(p);
+            if (want.getBlock().asItem() != item || mc.world.getBlockState(p).isOf(want.getBlock())) continue;
+            boolean two = want.getBlock() instanceof SlabBlock && want.get(SlabBlock.TYPE) == SlabType.DOUBLE;
+            n += two ? 2 : 1;
+            if (n >= max64) return max64;
+        }
+        return Math.max(n, 1);
     }
 
     int count(MinecraftClient mc, Item item) {
