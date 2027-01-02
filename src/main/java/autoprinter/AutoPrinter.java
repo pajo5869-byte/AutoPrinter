@@ -29,6 +29,7 @@ import net.minecraft.util.hit.BlockHitResult;
 import net.minecraft.util.math.*;
 
 import net.minecraft.block.SlabBlock;
+import net.minecraft.registry.tag.ItemTags;
 import net.minecraft.block.Blocks;
 import net.minecraft.block.Waterloggable;
 import net.minecraft.block.AbstractRailBlock;
@@ -48,8 +49,12 @@ public class AutoPrinter implements ClientModInitializer {
     boolean running, autoConfirm, clickedConfirm, openGui;
     KeyBinding key;
     long maxEach = 0, budget = 0, spent = 0, pending = 0;
-    BlockPos min, max;
-    boolean pouring, poured;
+    BlockPos min, max, pillarBase;
+    final Set<BlockPos> pillars = new HashSet<>(), broken = new HashSet<>();
+    final Map<BlockPos, Integer> deferred = new HashMap<>(), comebacks = new HashMap<>();
+    boolean cleanedPillars;
+    int stockedLayer, buyNeed, pourLayer, sellStage, dug, dugAtRetry;
+    boolean pouring;
     final Map<Item, Integer> baseline = new HashMap<>();
     final Set<BlockPos> skipped = new HashSet<>();
     boolean retried;
@@ -79,7 +84,8 @@ public class AutoPrinter implements ClientModInitializer {
     void start(MinecraftClient mc) {
         running = true; buyStage = 0; buyFails = 0; target = null; path.clear(); aim = 0;
         if (!findBounds(mc)) { stop(mc, "Can't start: no schematic blocks found within 48 blocks. Load it, create a placement, enable rendering, stand close"); return; }
-        clearing = true; skipped.clear(); retried = false; pouring = false; poured = false;
+        clearing = true; pillarBase = null; cleanedPillars = false;
+        pillars.clear(); broken.clear(); deferred.clear(); comebacks.clear(); sellStage = 0; dug = 0; dugAtRetry = 0; stockedLayer = Integer.MIN_VALUE; skipped.clear(); retried = false; pouring = false;
         baseline.clear(); // what you already carry is never dropped
         for (ItemStack st : mc.player.getInventory().getMainStacks())
             baseline.merge(st.getItem(), st.getCount(), Integer::sum);
@@ -124,23 +130,30 @@ public class AutoPrinter implements ClientModInitializer {
             release(mc);
             target = findTarget(mc);
             targetSince = ticks; path.clear(); aim = 0;
-            if (!running || clearing) { target = null; return; }
+            if (!running || clearing || pouring) { target = null; return; }
             if (target == null) {
                 if (!skipped.isEmpty() && !retried) { retried = true; skipped.clear(); clearing = true; say(mc, "Retrying skipped blocks"); }
-                else if (!poured) pouring = true;
+                else if (!cleanedPillars && pillars.stream().anyMatch(p -> mc.world.getBlockState(p).isOf(Blocks.COBBLESTONE))) {
+                    cleanedPillars = true; pillars.clear(); clearing = true;
+                }
                 else if (dropExtra(mc)) return;
                 else stop(mc, "Finished. Blocks skipped: " + skipped.size() + ", rails bent wrong: " + wrongRails(mc));
                 return;
             }
         }
-        if (ticks - targetSince > 400) { giveUp(mc); return; }
+        if (ticks - targetSince > 800) { giveUp(mc); return; }
 
+        if (target.getY() != stockedLayer) {
+            release(mc);
+            if (buyForLayer(mc, target.getY())) return;
+            stockedLayer = target.getY();
+        }
         BlockState want = schematic.getBlockState(target);
         Item item = want.getBlock().asItem();
         int slot = find(mc, item);
-        if (slot < 0) { release(mc); buying = item; buyStage = 1; buy(mc); return; }
+        if (slot < 0) { release(mc); buyNeed = needCount(mc, item); buying = item; buyStage = 1; buy(mc); return; }
 
-        if (!inReach(mc.player.getBlockPos(), target) || !mc.player.isOnGround()) { move(mc); return; }
+        if (pillarBase != null || !inReach(mc.player.getBlockPos(), target) || !mc.player.isOnGround()) { move(mc); return; }
         release(mc);
         Vec3d mid = Vec3d.ofBottomCenter(mc.player.getBlockPos());
         if (Math.hypot(mid.x - mc.player.getX(), mid.z - mc.player.getZ()) > 0.35) {
@@ -149,10 +162,7 @@ public class AutoPrinter implements ClientModInitializer {
             mc.options.forwardKey.setPressed(true);
             return;
         }
-        if (slot > 8) {
-            mc.interactionManager.clickSlot(mc.player.playerScreenHandler.syncId, slot, 8, SlotActionType.SWAP, mc.player);
-            wait = 3; return;
-        }
+        if (slot > 8) { toHotbar(mc, slot, freeHotbar(mc)); return; }
         mc.player.getInventory().setSelectedSlot(slot);
         place(mc, want);
     }
@@ -284,24 +294,21 @@ public class AutoPrinter implements ClientModInitializer {
             release(mc);
             target = null; path.clear(); targetSince = ticks; aim = 0;
             for (BlockPos p : BlockPos.iterate(min, max)) { // lowest layer comes first
-                if (!wantsSource(p) || sameSource(mc, p) || skipped.contains(p)) continue;
+                if (p.getY() != pourLayer || !wantsSource(p) || sameSource(mc, p) || skipped.contains(p)) continue;
                 if (!contained(mc, p)) { skipped.add(p.toImmutable()); say(mc, "Would leak, not pouring at " + p.toShortString()); continue; }
                 target = p.toImmutable();
                 break;
             }
-            if (target == null) { pouring = false; poured = true; return; }
+            if (target == null) { if (sellBuckets(mc)) return; pouring = false; return; }
         }
-        if (ticks - targetSince > 400) { giveUp(mc); return; }
+        if (ticks - targetSince > 800) { giveUp(mc); return; }
         var want = SchematicWorldHandler.getSchematicWorld().getBlockState(target);
         Item bucket = want.isOf(Blocks.LAVA) ? Items.LAVA_BUCKET : Items.WATER_BUCKET;
         int slot = find(mc, bucket);
-        if (slot < 0) { release(mc); buying = bucket; buyStage = 1; buy(mc); return; }
-        if (!inReach(mc.player.getBlockPos(), target) || !mc.player.isOnGround()) { move(mc); return; }
+        if (slot < 0) { release(mc); buyNeed = 1; buying = bucket; buyStage = 1; buy(mc); return; }
+        if (pillarBase != null || !inReach(mc.player.getBlockPos(), target) || !mc.player.isOnGround()) { move(mc); return; }
         release(mc);
-        if (slot > 8) {
-            mc.interactionManager.clickSlot(mc.player.playerScreenHandler.syncId, slot, 8, SlotActionType.SWAP, mc.player);
-            wait = 3; return;
-        }
+        if (slot > 8) { toHotbar(mc, slot, freeHotbar(mc)); return; }
         mc.player.getInventory().setSelectedSlot(slot);
         mc.options.sneakKey.setPressed(true);
         for (Direction side : Direction.values()) {
@@ -318,6 +325,65 @@ public class AutoPrinter implements ClientModInitializer {
             return;
         }
         giveUp(mc);
+    }
+
+    void toHotbar(MinecraftClient mc, int from, int hotbar) {
+        int screenSlot = from < 9 ? from + 36 : from;
+        mc.interactionManager.clickSlot(mc.player.playerScreenHandler.syncId, screenSlot, hotbar, SlotActionType.SWAP, mc.player);
+        wait = 3;
+    }
+
+    int freeHotbar(MinecraftClient mc) {
+        for (int i = 1; i < 9; i++) if (mc.player.getInventory().getStack(i).isEmpty()) return i;
+        return 8;
+    }
+
+    // Starts a purchase if this layer needs more of something than you carry
+    boolean buyForLayer(MinecraftClient mc, int y) {
+        var schematic = SchematicWorldHandler.getSchematicWorld();
+        Map<Item, Integer> needs = new LinkedHashMap<>();
+        for (BlockPos p : BlockPos.iterate(new BlockPos(min.getX(), y, min.getZ()), new BlockPos(max.getX(), y, max.getZ()))) {
+            if (!needed(mc, p)) continue;
+            BlockState want = schematic.getBlockState(p);
+            boolean two = want.getBlock() instanceof SlabBlock && want.get(SlabBlock.TYPE) == SlabType.DOUBLE
+                && mc.world.getBlockState(p).isReplaceable();
+            needs.merge(want.getBlock().asItem(), two ? 2 : 1, Integer::sum);
+        }
+        for (var e : needs.entrySet()) {
+            int missing = e.getValue() - count(mc, e.getKey());
+            if (missing <= 0) continue;
+            buying = e.getKey();
+            buyNeed = Math.min(missing, buying.getMaxCount());
+            buyStage = 1;
+            return true;
+        }
+        return false;
+    }
+
+    // Opens /sell, shift-clicks the empty buckets in, closes. Returns true while busy.
+    boolean sellBuckets(MinecraftClient mc) {
+        int keep = baseline.getOrDefault(Items.BUCKET, 0);
+        if (sellStage == 0) {
+            if (count(mc, Items.BUCKET) <= keep) return false;
+            mc.player.networkHandler.sendChatCommand("sell");
+            sellStage = 1; wait = 30;
+            return true;
+        }
+        if (mc.currentScreen instanceof HandledScreen<?> gui
+            && gui.getScreenHandler() instanceof GenericContainerScreenHandler box) {
+            for (int i = box.getRows() * 9; i < box.slots.size(); i++) {
+                ItemStack st = box.getSlot(i).getStack();
+                if (st.isOf(Items.BUCKET) && count(mc, Items.BUCKET) - st.getCount() >= keep) {
+                    mc.interactionManager.clickSlot(box.syncId, i, 0, SlotActionType.QUICK_MOVE, mc.player);
+                    wait = 5;
+                    return true;
+                }
+            }
+            mc.player.closeHandledScreen();
+        } else say(mc, "/sell did not open a menu, keeping the buckets");
+        sellStage = 0; wait = 20;
+        pouring = false;
+        return true;
     }
 
     boolean sameDirection(BlockState want, BlockState got) {
@@ -374,9 +440,13 @@ public class AutoPrinter implements ClientModInitializer {
         Map<BlockPos, BlockPos> parent = new HashMap<>();
         Map<BlockPos, Double> cost = new HashMap<>();
         queue.add(new Node(from, 0, 0)); cost.put(from, 0.0);
+        BlockPos under = null;
         for (int n = 0; n < 4000 && !queue.isEmpty(); n++) {
             Node node = queue.poll();
             BlockPos c = node.pos();
+            boolean near = target.getY() > c.getY() + 1
+                && Math.hypot(target.getX() - c.getX(), target.getZ() - c.getZ()) <= 3;
+            if (near && (under == null || c.getY() > under.getY())) under = c;
             if (inReach(c, target)) {
                 LinkedList<BlockPos> out = new LinkedList<>();
                 for (BlockPos p = c; !p.equals(from); p = parent.get(p)) out.addFirst(p);
@@ -403,17 +473,52 @@ public class AutoPrinter implements ClientModInitializer {
                 }
             }
         }
-        return new ArrayList<>();
+        LinkedList<BlockPos> out = new LinkedList<>();
+        if (under != null)
+            for (BlockPos p = under; !p.equals(from); p = parent.get(p)) out.addFirst(p);
+        return out;
+    }
+
+    // Jump and put cobblestone where you were standing
+    void pillar(MinecraftClient mc) {
+        if (pillarBase == null) {
+            int slot = find(mc, Items.COBBLESTONE);
+            if (slot < 0) { buying = Items.COBBLESTONE; buyNeed = 16; buyStage = 1; return; }
+            if (slot > 8) { toHotbar(mc, slot, freeHotbar(mc)); return; }
+            mc.player.getInventory().setSelectedSlot(slot);
+            if (!mc.player.isOnGround()) return;
+            pillarBase = mc.player.getBlockPos();
+        }
+        mc.player.setPitch(90);
+        if (mc.player.getY() < pillarBase.getY() + 1.0) {
+            mc.options.jumpKey.setPressed(true);
+            if (mc.player.isOnGround() && ticks % 20 == 0) pillarBase = null; // jump failed, try again
+            return;
+        }
+        BlockPos support = pillarBase.down();
+        Vec3d hit = Vec3d.ofCenter(support).add(0, 0.5, 0);
+        mc.interactionManager.interactBlock(mc.player, Hand.MAIN_HAND, new BlockHitResult(hit, Direction.UP, support, false));
+        mc.player.swingHand(Hand.MAIN_HAND);
+        pillars.add(pillarBase);
+        pillarBase = null; path.clear(); wait = 8;
     }
 
     void move(MinecraftClient mc) {
         release(mc);
+        if (pillarBase != null) { pillar(mc); return; }
         if (path.isEmpty() || ticks % 60 == 0) {
             if (!mc.player.isOnGround()) return;
             path = findPath(mc);
             if (path.isEmpty()) {
-                // already in the right block but still falling/settling is fine
-                if (!inReach(mc.player.getBlockPos(), target)) giveUp(mc);
+                BlockPos me = mc.player.getBlockPos();
+                if (inReach(me, target)) return; // still settling
+                double across = Math.hypot(target.getX() - me.getX(), target.getZ() - me.getZ());
+                if (target.getY() > me.getY() + 1 && across <= 3.5 && open(mc, me.up(2)) && pillars.size() < 200) {
+                    pillar(mc);
+                } else if (pillars.contains(me.down()) && target.getY() <= me.getY()) { // dig back down
+                    look(mc, Vec3d.ofCenter(me.down()));
+                    mc.options.attackKey.setPressed(true);
+                } else giveUp(mc);
                 return;
             }
         }
@@ -447,7 +552,7 @@ public class AutoPrinter implements ClientModInitializer {
 
     boolean obstacle(MinecraftClient mc, BlockPos p) {
         BlockState got = mc.world.getBlockState(p);
-        if (skipped.contains(p) || got.isReplaceable() || got.getHardness(mc.world, p) < 0) return false;
+        if (skipped.contains(p) || pillars.contains(p) && SchematicWorldHandler.getSchematicWorld().getBlockState(p).isAir() || got.isReplaceable() || got.getHardness(mc.world, p) < 0) return false;
         BlockState want = SchematicWorldHandler.getSchematicWorld().getBlockState(p);
         return !got.isOf(want.getBlock()) || !sameDirection(want, got);
     }
@@ -456,20 +561,32 @@ public class AutoPrinter implements ClientModInitializer {
     void clear(MinecraftClient mc) {
         BlockPos me = mc.player.getBlockPos();
         if (target == null || !obstacle(mc, target)) {
+            if (target != null && !skipped.contains(target)) { dug++; broken.add(target); }
             release(mc);
             target = null; path.clear(); targetSince = ticks;
             for (int y = max.getY(); y >= min.getY() && target == null; y--)
                 for (BlockPos p : BlockPos.iterate(new BlockPos(min.getX(), y, min.getZ()), new BlockPos(max.getX(), y, max.getZ()))) {
                     if (!obstacle(mc, p)) continue;
+                    if (broken.remove(p)) { // it came back
+                        BlockPos back = p.toImmutable();
+                        if (comebacks.merge(back, 1, Integer::sum) >= 3) { skipped.add(back); say(mc, "Keeps coming back: " + back.toShortString()); continue; }
+                        deferred.put(back, dug + 10);
+                    }
+                    if (deferred.getOrDefault(p, 0) > dug) continue;
                     if (target == null || p.getSquaredDistance(me) < target.getSquaredDistance(me)) target = p.toImmutable();
                 }
-            if (target == null) { if (dropExtra(mc)) return; clearing = false; say(mc, "Area clear, building"); return; }
+            if (target == null) {
+                if (deferred.values().stream().anyMatch(v -> v > dug)) { deferred.clear(); return; } // fewer than 10 left
+                if (!skipped.isEmpty() && dug > dugAtRetry) { dugAtRetry = dug; skipped.clear(); return; }
+                if (dropExtra(mc)) return;
+                if (!skipped.isEmpty()) say(mc, "Could not reach " + skipped.size() + " blocks to dig");
+                clearing = false; say(mc, "Area clear, building"); return; }
         }
         // never break chests, spawners and other block entities
         if (mc.world.getBlockEntity(target) != null) { giveUp(mc); return; }
         if (ticks - targetSince > 600) { giveUp(mc); return; }
-        if (target.equals(me.down()) || !inReach(me, target)) {
-            if (target.equals(me.down())) { // step off the block before breaking it
+        if (pillarBase != null || target.equals(me.down()) && !pillars.contains(target) || !inReach(me, target)) {
+            if (target.equals(me.down()) && !pillars.contains(target)) { // step off the block before breaking it
                 for (Direction d : Direction.Type.HORIZONTAL)
                     if (stand(mc, me.offset(d))) { path = new ArrayList<>(List.of(me.offset(d))); break; }
                 if (path.isEmpty()) { giveUp(mc); return; }
@@ -479,10 +596,12 @@ public class AutoPrinter implements ClientModInitializer {
         release(mc);
         BlockState state = mc.world.getBlockState(target);
         var inv = mc.player.getInventory();
-        int best = inv.getSelectedSlot();
-        for (int i = 0; i < 9; i++)
-            if (inv.getStack(i).getMiningSpeedMultiplier(state) > inv.getStack(best).getMiningSpeedMultiplier(state)) best = i;
-        inv.setSelectedSlot(best);
+        int pick = -1;
+        for (int i = 0; i < 36 && pick < 0; i++)
+            if (inv.getStack(i).isIn(ItemTags.PICKAXES)) pick = i;
+        if (pick > 0 && !inv.getStack(0).isIn(ItemTags.PICKAXES)) { toHotbar(mc, pick, 0); return; }
+        if (pick < 0) { stop(mc, "No pickaxe in your inventory"); return; }
+        inv.setSelectedSlot(0);
         look(mc, Vec3d.ofCenter(target));
         // Hold left click while the crosshair is on a block that should go; the game does the mining
         if (mc.crosshairTarget instanceof BlockHitResult hit && obstacle(mc, hit.getBlockPos())
@@ -498,7 +617,7 @@ public class AutoPrinter implements ClientModInitializer {
 
     void giveUp(MinecraftClient mc) {
         say(mc, "Skipping " + target.toShortString());
-        skipped.add(target); target = null; path.clear(); aim = 0;
+        skipped.add(target); target = null; pillarBase = null; path.clear(); aim = 0;
         release(mc);
     }
 
@@ -542,6 +661,12 @@ public class AutoPrinter implements ClientModInitializer {
                 for (BlockPos p : BlockPos.iterate(new BlockPos(min.getX(), y, min.getZ()), new BlockPos(max.getX(), y, max.getZ())))
                     if (needed(mc, p)) skipped.add(p.toImmutable()); // nothing to place against, retry at the end
             }
+            // solid blocks of this layer are done: fill its water and lava before going higher
+            for (BlockPos p : BlockPos.iterate(new BlockPos(min.getX(), y, min.getZ()), new BlockPos(max.getX(), y, max.getZ())))
+                if (wantsSource(p) && !sameSource(mc, p) && !skipped.contains(p)) {
+                    pouring = true; pourLayer = y;
+                    return null;
+                }
         }
         return null;
     }
@@ -563,7 +688,7 @@ public class AutoPrinter implements ClientModInitializer {
             if (!(mc.currentScreen instanceof HandledScreen<?> hs)
                 || !(hs.getScreenHandler() instanceof GenericContainerScreenHandler h)) { failBuy(mc, "AH did not open"); return; }
             int bestSlot = -1; long bestTotal = Long.MAX_VALUE;
-            int need = needCount(mc, buying);
+            int need = buyNeed;
             for (int i = 0; i < (h.getRows() - 1) * 9; i++) {
                 ItemStack st = h.getSlot(i).getStack();
                 if (!st.isOf(buying) || st.getCount() < need) continue;
