@@ -561,7 +561,11 @@ public class AutoPrinter implements ClientModInitializer {
     void clear(MinecraftClient mc) {
         BlockPos me = mc.player.getBlockPos();
         if (target == null || !obstacle(mc, target)) {
-            if (target != null && !skipped.contains(target)) { dug++; broken.add(target); }
+            if (target != null && !skipped.contains(target)) {
+                dug++; broken.add(target);
+                release(mc); target = null; wait = 3; // keep looking at it for 0.15 s
+                return;
+            }
             release(mc);
             target = null; path.clear(); targetSince = ticks;
             for (int y = max.getY(); y >= min.getY() && target == null; y--)
